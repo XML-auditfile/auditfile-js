@@ -122,6 +122,7 @@ function keyValue(type, value) {
 /**
  * Streaming validator for a compiled {@link SchemaSet}. Feed it the element events of a document in order;
  * it reports every violation through `report(message, line, column)` and never stops on its own.
+ * Several documents can follow one another: each root element is validated as a document of its own.
  */
 export class XsdValidator {
     #set;
@@ -153,6 +154,8 @@ export class XsdValidator {
         const parent = this.#stack.at(-1);
         let declaration = null;
         if (parent === undefined) {
+            // A root element: the first of the document, or of the next document (a part of a split audit file of complete files).
+            this.#ids = new Set();
             declaration = this.#set.elements.get(qualified(event.ns, event.local)) ?? null;
             if (declaration === null) {
                 this.#error(event, `Element '${event.local}': No matching global declaration available for the validation root.`);

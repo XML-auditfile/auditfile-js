@@ -105,9 +105,11 @@ export function iterate(stream, keepOpen) {
 }
 
 /**
- * Reads the parts of a source one after another as one document.
- * For continuation parts a leading byte order mark and XML declaration are skipped; a part in another encoding
- * than the first is refused (PartEncodingError), because it would be decoded with the encoding of the first part.
+ * Reads the parts of a source one after another.
+ * A part that follows a complete document (see {@link ConcatenatedStream#isDocumentComplete}) is a complete audit file
+ * itself and starts a new document; any other part continues the document, and its leading byte order mark and XML
+ * declaration are skipped. A part in another encoding than the first is refused (PartEncodingError), because a
+ * continuation would be decoded with the encoding of the first part.
  * Collects size, SHA-256 and line count per part when collectStatistics is set.
  */
 export class ConcatenatedStream {
@@ -116,8 +118,16 @@ export class ConcatenatedStream {
     completed = [];
     /** Number (1-based) of the part the most recent chunk came from. */
     part = 0;
+    /** Number (1-based) of the document the most recent chunk belongs to. */
+    document = 0;
     /** Bytes handed out so far, over all parts. */
     position = 0;
+    /**
+     * Set by the reader: true when the bytes handed out so far form a complete document (its root element is closed),
+     * so the next part starts a new one. Asked when a part after the first is opened.
+     * @type {() => boolean}
+     */
+    isDocumentComplete = () => false;
     /** @type {PartEncoding | null} */
     #encoding = null;
 
@@ -186,7 +196,13 @@ export class ConcatenatedStream {
                     throw new PartEncodingError(part.number, encoding, this.#encoding);
                 }
 
-                const rest = part.number === 1 ? first : first.subarray(encoding.skipDeclaration(first, Math.min(first.length, PREFIX_SIZE)));
+                // A new document keeps its own XML declaration; a continuation must not repeat it.
+                const startsDocument = part.number === 1 || this.isDocumentComplete();
+                if (startsDocument) {
+                    this.document++;
+                }
+
+                const rest = startsDocument ? first : first.subarray(encoding.skipDeclaration(first, Math.min(first.length, PREFIX_SIZE)));
                 if (rest.length > 0) {
                     this.position += rest.length;
                     yield rest;
