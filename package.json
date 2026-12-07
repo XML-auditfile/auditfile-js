@@ -1,6 +1,6 @@
 {
   "name": "@xml-auditfile/auditfile",
-  "version": "0.1.0-alpha",
+  "version": "1.0.0",
   "description": "Streaming reader for Dutch tax audit files (XAF and related), following auditfile-spec.",
   "keywords": [
     "xaf",
