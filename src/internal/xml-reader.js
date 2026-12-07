@@ -32,6 +32,10 @@ function createDecoder(encoding) {
 /**
  * Pull reader over a byte stream: start, text and end events with line, column, depth and source part.
  * DTDs are refused, entities other than the five predefined ones are errors, and namespaces are resolved.
+ *
+ * The stream can hold several documents, one per part of a split audit file of complete files: each is parsed on its own,
+ * and the root element of the next one follows as another event at depth 0. Line numbers continue over the parts,
+ * as for a split audit file that is cut into continuation parts.
  */
 export class XmlReader {
     #stream;
@@ -50,8 +54,13 @@ export class XmlReader {
     #fed = 0;
     #characters = 0;
     #maxCharacters = 0;
+    /** Number of the document being parsed (1-based). */
+    #document = 1;
+    #sawRoot = false;
+    #closedRoot = false;
+    /** Lines of the documents before this one, so line numbers continue over the parts. */
+    #lineOffset = 0;
 
-    /** @param {import('./streams.js').ConcatenatedStream} stream */
     /**
      * @param {import('./streams.js').ConcatenatedStream} stream
      * @param {{ maxCharacters?: number }} [limits] maxCharacters: characters in the whole document; 0 is no limit.
@@ -59,20 +68,26 @@ export class XmlReader {
     constructor(stream, { maxCharacters = 0 } = {}) {
         this.#maxCharacters = maxCharacters;
         this.#stream = stream;
+        // Asked before the next part is read, so everything before it has been parsed.
+        stream.isDocumentComplete = () => this.#closedRoot && this.#depth === 0;
         this.#chunks = stream.chunks();
+        this.#parser = this.#createParser();
+    }
+
+    #createParser() {
         const parser = new SaxesParser({ xmlns: true, position: true, forceXMLVersion: true, defaultXMLVersion: '1.0' });
-        this.#parser = parser;
+        const line = () => parser.line + this.#lineOffset;
 
         parser.on('error', (error) => {
-            throw new XmlSyntaxError(error.message.replace(/^\d+:\d+: /, ''), parser.line, parser.column + 1, this.#stream.part);
+            throw new XmlSyntaxError(error.message.replace(/^\d+:\d+: /, ''), line(), parser.column + 1, this.#stream.part);
         });
         parser.on('doctype', () => {
-            throw new XmlSyntaxError('For security reasons DTD is prohibited in this XML document.', parser.line, parser.column + 1, this.#stream.part);
+            throw new XmlSyntaxError('For security reasons DTD is prohibited in this XML document.', line(), parser.column + 1, this.#stream.part);
         });
         parser.on('opentagstart', (tag) => {
             this.#flushText();
             // The parser stands after the name; report the position of the name itself (1-based), as .NET does.
-            this.#tagLine = parser.line;
+            this.#tagLine = line();
             this.#tagColumn = Math.max(1, parser.column - tag.name.length + 1);
         });
         parser.on('opentag', (tag) => {
@@ -86,7 +101,8 @@ export class XmlReader {
                 line: this.#tagLine, column: this.#tagColumn, depth: this.#depth, part: this.#stream.part,
             });
             if (this.#depth === 0) {
-                this.rootOffset = this.#fed;
+                this.#sawRoot = true;
+                this.rootOffset ??= this.#fed;
             }
 
             this.#depth++;
@@ -94,17 +110,48 @@ export class XmlReader {
         parser.on('closetag', (tag) => {
             this.#flushText();
             this.#depth--;
-            this.#queue.push({ kind: END, ns: tag.uri, local: tag.local, line: parser.line, column: parser.column, depth: this.#depth, part: this.#stream.part });
+            if (this.#depth === 0) {
+                this.#closedRoot = true;
+            }
+
+            this.#queue.push({ kind: END, ns: tag.uri, local: tag.local, line: line(), column: parser.column, depth: this.#depth, part: this.#stream.part });
         });
         const text = (value) => {
             if (this.#pendingText === null) {
-                this.#pendingText = { kind: TEXT, text: value, line: parser.line, column: parser.column, part: this.#stream.part };
+                this.#pendingText = { kind: TEXT, text: value, line: line(), column: parser.column, part: this.#stream.part };
             } else {
                 this.#pendingText.text += value;
             }
         };
         parser.on('text', text);
         parser.on('cdata', text);
+        return parser;
+    }
+
+    /** Ends the document parsed so far and starts the next one: a part that is a complete audit file itself. */
+    #startDocument() {
+        // Before closing: closing resets the parser's position. The next document starts on the line this one ends on.
+        const line = this.#parser.line;
+        this.#finishDocument();
+        this.#lineOffset += line - 1;
+        this.#parser = this.#createParser();
+        this.#decoder = null;
+        this.#document = this.#stream.document;
+        this.#sawRoot = false;
+        this.#closedRoot = false;
+    }
+
+    #finishDocument() {
+        if (this.#decoder !== null) {
+            this.#write(this.#decoder.decode());
+        }
+
+        // A later part with nothing but comments adds nothing; only the first must have a root element.
+        if (this.#document === 1 || this.#sawRoot) {
+            this.#parser.close();
+        }
+
+        this.#flushText();
     }
 
     /** Bytes before the slice in which the root element starts; precise to one slice (64 KB). */
@@ -187,13 +234,12 @@ export class XmlReader {
         try {
             if (result.done) {
                 this.#ended = true;
-                if (this.#decoder !== null) {
-                    this.#write(this.#decoder.decode());
-                }
-
-                this.#parser.close();
-                this.#flushText();
+                this.#finishDocument();
                 return;
+            }
+
+            if (this.#stream.document !== this.#document) {
+                this.#startDocument();
             }
 
             this.#decoder ??= createDecoder(PartEncoding.detect(result.value).name);
@@ -206,7 +252,7 @@ export class XmlReader {
         } catch (error) {
             this.#ended = true;
             if (error instanceof TypeError && /decode|encoded data/i.test(error.message)) {
-                throw new XmlSyntaxError(`Invalid byte sequence for the encoding: ${error.message}`, this.#parser.line, this.#parser.column + 1, this.#stream.part);
+                throw new XmlSyntaxError(`Invalid byte sequence for the encoding: ${error.message}`, this.#parser.line + this.#lineOffset, this.#parser.column + 1, this.#stream.part);
             }
 
             throw error;
@@ -217,7 +263,7 @@ export class XmlReader {
         if (text.length > 0) {
             this.#characters += text.length;
             if (this.#maxCharacters > 0 && this.#characters > this.#maxCharacters) {
-                throw new XmlSyntaxError(`The document has more than ${this.#maxCharacters} characters.`, this.#parser.line, this.#parser.column + 1, this.#stream.part);
+                throw new XmlSyntaxError(`The document has more than ${this.#maxCharacters} characters.`, this.#parser.line + this.#lineOffset, this.#parser.column + 1, this.#stream.part);
             }
 
             this.#parser.write(text);

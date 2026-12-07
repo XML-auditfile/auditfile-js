@@ -11,7 +11,7 @@ import { SchemaSet } from '../xsd/schema-set.js';
 import { XsdValidator } from '../xsd/validator.js';
 import { MappingPlan } from './mapping-plan.js';
 import { CANCELLATION_INTERVAL, ReadMode } from './read-options.js';
-import { RowLoader } from './row-loader.js';
+import { isRootOf, RowLoader, rootMismatch } from './row-loader.js';
 
 const PEEK_LIMIT = 1024 * 1024;
 const MAX_XSD_SIZE = 16 * 1024 * 1024;
@@ -112,7 +112,8 @@ export class ReadSession {
                 observers.push(new XafRules(this.schema, this.diagnostics));
             }
 
-            const loader = new RowLoader(reader, this.schema, this.resolution, this.#options, this.diagnostics, observers, validate);
+            const loader = new RowLoader(reader, this.schema, this.resolution, this.#options, this.diagnostics, observers, validate,
+                this.#source.parts.length > 1);
             for await (const row of loader.rows()) {
                 this.#rowCounts.set(row.table.name, (this.#rowCounts.get(row.table.name) ?? 0) + 1);
                 yield row;
@@ -178,10 +179,10 @@ export class ReadSession {
                 return;
             }
 
-            let counts;
+            let result;
             try {
-                counts = await this.#countRows(reader, feed);
-                if (counts === null) {
+                result = await this.#countRows(reader, feed);
+                if (result === null) {
                     return;
                 }
             } catch (error) {
@@ -193,17 +194,21 @@ export class ReadSession {
             }
 
             this.#parts = stream.completed;
-            this.#checkTables(counts);
+            this.#checkTables(result.counts);
+            // Parts that are complete audit files repeat the header, the company and master data, which loading merges:
+            // the rows per table are known only then, so the schema has no counts rather than counts that are too high.
             const r = this.resolution;
-            this.schema = AuditfileSchema.create(r.version, r.fileNamespace, r.source, r.dialect?.name ?? null, counts);
+            this.schema = AuditfileSchema.create(r.version, r.fileNamespace, r.source, r.dialect?.name ?? null,
+                result.documents > 1 ? null : result.counts);
         } finally {
             await reader.close();
         }
     }
 
     /**
-     * Walks the document (feeding the XSD validator, when validating) and counts the rows per table.
-     * Recognizes a dialect by the software description on the way. Returns null after XAF-X003.
+     * Walks the document (feeding the XSD validator, when validating) and counts the rows per table and the documents:
+     * more than one for a split audit file of complete files. Recognizes a dialect by the software description on the way.
+     * Returns null after XAF-X003, or XAF-V005 for a part with another root element.
      */
     async #countRows(reader, feed) {
         const r = this.resolution;
@@ -216,6 +221,7 @@ export class ReadSession {
         let software = null;
         let softwareDepth = -1;
         let events = 0;
+        let documents = 0;
 
         for (let event = await reader.next(); event !== null; event = reader.poll() ?? await reader.next()) {
             if (events++ % CANCELLATION_INTERVAL === 0) {
@@ -244,6 +250,11 @@ export class ReadSession {
                 return null;
             }
 
+            if (depth === 0 && ++documents > 1 && !isRootOf(event, r.version)) {
+                this.diagnostics.add('XAF-V005', new Location(event.part, event.line, event.column, null), rootMismatch(event, r.version));
+                return null;
+            }
+
             const parent = depth === 0 ? plan.root : nodes[depth - 1];
             const node = parent != null && event.ns === namespace ? parent.children.get(event.local) ?? null : null;
             nodes[depth] = node;
@@ -256,7 +267,7 @@ export class ReadSession {
             }
         }
 
-        return counts;
+        return { counts, documents };
     }
 
     /** Reports a well-formedness, encoding or source error; returns false for anything else. */

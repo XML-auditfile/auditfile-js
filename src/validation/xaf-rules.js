@@ -104,6 +104,10 @@ class TotalsRule {
         compare(row, this.count.name, row.getInteger(this.count), actual.count, diagnostics);
         compare(row, this.debit.name, row.getDecimal(this.debit), actual.debit, diagnostics);
         compare(row, this.credit.name, row.getDecimal(this.credit), actual.credit, diagnostics);
+        if (!this.perParent) {
+            // The next owner is the company of the next part of a split audit file of complete files, with its own lines.
+            this.#all = new Totals();
+        }
     }
 }
 
@@ -113,6 +117,11 @@ class TotalsRule {
  * Rules whose tables or columns do not exist in a version are skipped. Columns are looked up once, not per row.
  */
 export class XafRules {
+    /**
+     * Sees every row as read, also the header, company and master data that a later part of a split audit file of
+     * complete files repeats and that are not handed out again: each part's counts and totals are checked against its own lines.
+     */
+    checksEachPart = true;
     #diagnostics;
     #transactions = new Map();
     #rules = [];

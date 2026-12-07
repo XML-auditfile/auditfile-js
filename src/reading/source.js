@@ -44,7 +44,8 @@ export class AuditfileSource {
     }
 
     /**
-     * A split audit file as streams that can be read only once: the first part followed by its continuation parts, in order.
+     * A split audit file as streams that can be read only once, in order: the first part followed by its continuation parts,
+     * or parts that are complete audit files each.
      * The reader does not close or destroy the streams.
      * @param {...[string, unknown]} parts
      */
@@ -81,7 +82,8 @@ export class AuditfileSource {
     }
 
     /**
-     * A split audit file as stream factories: the first part followed by its continuation parts, in order.
+     * A split audit file as stream factories, in order: the first part followed by its continuation parts,
+     * or parts that are complete audit files each.
      * Every factory returns a fresh stream on every call, so the source can be read twice. The reader closes the streams it gets.
      * @param {...[string, () => unknown]} parts
      */
